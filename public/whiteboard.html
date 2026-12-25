@@ -1,0 +1,150 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <title>Excalidraw MCP Whiteboard</title>
+  <style>
+    * { box-sizing: border-box; user-select: none; }
+    body { margin: 0; font-family: "Comic Sans MS", "Segoe Print", cursive, sans-serif; background: #fafaf9; overflow: hidden; }
+    #toolbar {
+      position: fixed; top: 12px; left: 50%; transform: translateX(-50%); z-index: 10;
+      display: flex; gap: 6px; padding: 6px 10px; background: #fff;
+      border: 1.5px solid #1e293b; border-radius: 10px; box-shadow: 3px 3px 0 #1e293b;
+    }
+    button {
+      border: 1px solid #cbd5e1; background: #fff; padding: 6px 10px; border-radius: 6px;
+      cursor: pointer; font-family: inherit; font-size: 13px;
+    }
+    button.active { background: #dbeafe; border-color: #2563eb; font-weight: bold; }
+    #title { position: fixed; top: 16px; left: 16px; font-size: 18px; font-weight: bold; color: #1e293b; z-index: 10; }
+    #board {
+      width: 100vw; height: 100vh; cursor: grab;
+      background-image: radial-gradient(#cbd5e1 1.2px, transparent 1.2px);
+      background-size: 22px 22px;
+    }
+    #board.pen { cursor: crosshair; }
+  </style>
+</head>
+<body>
+  <div id="title">Interactive Whiteboard</div>
+  <div id="toolbar">
+    <button id="selectBtn" class="active">Select / Drag</button>
+    <button id="penBtn">Pen</button>
+    <button id="clearBtn">Clear Ink</button>
+    <button id="fitBtn">Reset View</button>
+    <button id="syncBtn">Sync to ChatGPT</button>
+  </div>
+  <svg id="board"><g id="viewport"></g></svg>
+
+  <script>
+    const svg = document.getElementById("board");
+    const viewport = document.getElementById("viewport");
+    const titleEl = document.getElementById("title");
+
+    let state = { title: "Interactive Whiteboard", nodes: [], arrows: [], strokes: [] };
+    let tool = "select", scale = 1, panX = 0, panY = 0;
+    let draggingNode = null, dragOffset = { x: 0, y: 0 }, panning = false, panStart = { x: 0, y: 0 };
+    let currentStroke = null;
+
+    const jitter = (seed, amt = 2.2) => ((Math.sin(seed * 12.9898) * 43758.5453) % 1 - 0.5) * amt;
+    function sketchRectPath(x, y, w, h, seed) {
+      const p = (px, py, s) => `${(px + jitter(s)).toFixed(1)},${(py + jitter(s + 1)).toFixed(1)}`;
+      return `M ${p(x, y, seed)} L ${p(x + w, y, seed + 2)} L ${p(x + w, y + h, seed + 4)} L ${p(x, y + h, seed + 6)} Z`;
+    }
+
+    function render() {
+      titleEl.textContent = state.title || "Interactive Whiteboard";
+      viewport.setAttribute("transform", `translate(${panX},${panY}) scale(${scale})`);
+      let html = `<defs><marker id="ah" markerWidth="10" markerHeight="7" refX="8" refY="3.5" orient="auto">
+        <path d="M0,0 L10,3.5 L0,7" fill="none" stroke="#1e293b" stroke-width="1.8"/></marker></defs>`;
+
+      state.arrows.forEach((a, i) => {
+        const n1 = state.nodes.find(n => n.id === a.from);
+        const n2 = state.nodes.find(n => n.id === a.to);
+        if (!n1 || !n2) return;
+        const x1 = n1.x + n1.w / 2, y1 = n1.y + n1.h / 2;
+        const x2 = n2.x + n2.w / 2, y2 = n2.y + n2.h / 2;
+        const cx = (x1 + x2) / 2 + jitter(i + 10, 28), cy = (y1 + y2) / 2 + jitter(i + 20, 28);
+        html += `<path d="M${x1},${y1} Q${cx},${cy} ${x2},${y2}" fill="none" stroke="#1e293b" stroke-width="2" marker-end="url(#ah)" />`;
+        if (a.label) html += `<text x="${cx}" y="${cy - 6}" text-anchor="middle" font-size="13" fill="#334155">${a.label}</text>`;
+      });
+
+      state.nodes.forEach((n, i) => {
+        const d1 = sketchRectPath(n.x, n.y, n.w, n.h, i * 10 + 1);
+        const d2 = sketchRectPath(n.x, n.y, n.w, n.h, i * 10 + 50);
+        html += `<g data-id="${n.id}" style="cursor:move">
+          <path d="${d1}" fill="${n.color || '#fef3c7'}" stroke="#1e293b" stroke-width="2" />
+          <path d="${d2}" fill="none" stroke="#1e293b" stroke-width="1" opacity="0.6" />
+          <text x="${n.x + n.w / 2}" y="${n.y + 36}" text-anchor="middle" font-size="16" font-weight="bold" fill="#0f172a">${n.label}</text>
+          ${n.subtext ? `<text x="${n.x + n.w / 2}" y="${n.y + 60}" text-anchor="middle" font-size="13" fill="#475569">${n.subtext}</text>` : ""}
+        </g>`;
+      });
+
+      state.strokes.forEach(pts => {
+        const d = pts.map((p, i) => `${i ? "L" : "M"}${p.x.toFixed(1)},${p.y.toFixed(1)}`).join(" ");
+        html += `<path d="${d}" fill="none" stroke="#ef4444" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round" />`;
+      });
+      viewport.innerHTML = html;
+    }
+
+    const toWorld = (e) => ({ x: (e.clientX - panX) / scale, y: (e.clientY - panY) / scale });
+
+    svg.addEventListener("pointerdown", (e) => {
+      const pt = toWorld(e);
+      if (tool === "pen") {
+        currentStroke = [pt];
+        state.strokes.push(currentStroke);
+        return render();
+      }
+      const g = e.target.closest("g[data-id]");
+      if (g) {
+        draggingNode = state.nodes.find(n => n.id === g.dataset.id);
+        dragOffset = { x: pt.x - draggingNode.x, y: pt.y - draggingNode.y };
+      } else {
+        panning = true;
+        panStart = { x: e.clientX - panX, y: e.clientY - panY };
+      }
+    });
+
+    svg.addEventListener("pointermove", (e) => {
+      if (currentStroke) { currentStroke.push(toWorld(e)); return render(); }
+      if (draggingNode) {
+        const pt = toWorld(e);
+        draggingNode.x = pt.x - dragOffset.x;
+        draggingNode.y = pt.y - dragOffset.y;
+        return render();
+      }
+      if (panning) { panX = e.clientX - panStart.x; panY = e.clientY - panStart.y; render(); }
+    });
+
+    window.addEventListener("pointerup", () => { draggingNode = null; panning = false; currentStroke = null; });
+    svg.addEventListener("wheel", (e) => {
+      e.preventDefault();
+      scale = Math.min(2.5, Math.max(0.4, scale * (e.deltaY < 0 ? 1.08 : 0.92)));
+      render();
+    }, { passive: false });
+
+    document.getElementById("selectBtn").onclick = () => { tool = "select"; svg.classList.remove("pen"); };
+    document.getElementById("penBtn").onclick = () => { tool = "pen"; svg.classList.add("pen"); };
+    document.getElementById("clearBtn").onclick = () => { state.strokes = []; render(); };
+    document.getElementById("fitBtn").onclick = () => { scale = 1; panX = 0; panY = 0; render(); };
+
+    window.addEventListener("message", (event) => {
+      const msg = event.data;
+      if (msg?.method === "ui/notifications/tool-result" && msg.params?.structuredContent) {
+        state = { strokes: [], ...msg.params.structuredContent };
+        render();
+      }
+    });
+
+    document.getElementById("syncBtn").onclick = () => {
+      window.parent.postMessage({
+        jsonrpc: "2.0", id: Date.now(), method: "tools/call",
+        params: { name: "save_board", arguments: state }
+      }, "*");
+    };
+
+    render();
+  </script>
+</body>
+</html>
